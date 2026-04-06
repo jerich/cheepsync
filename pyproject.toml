@@ -1,0 +1,21 @@
+[build-system]
+requires = ["hatchling"]
+build-backend = "hatchling.build"
+
+[project]
+name = "cheepsync"
+version = "0.1.0"
+requires-python = ">=3.9"
+dependencies = [
+    "numpy>=1.24",
+    "scipy>=1.10",
+    "sounddevice>=0.4",
+    "click>=8.0",
+]
+
+[project.scripts]
+cheepsync-gen  = "cheepsync.generator:main"
+cheepsync-sync = "cheepsync.sync:main"
+
+[tool.hatch.build.targets.wheel]
+packages = ["cheepsync"]
