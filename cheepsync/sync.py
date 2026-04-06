@@ -422,8 +422,18 @@ def _run_ffmpeg(cmd: list[str], verbose: bool) -> None:
 )
 @click.option(
     "--threshold", default=5.0, show_default=True,
-    help="Detection threshold factor (noise_floor × factor).",
+    help="Absolute detection threshold factor (noise_floor × factor).",
 )
+@click.option(
+    "--rise", default=4.0, show_default=True,
+    help=(
+        "Rising-edge factor: candidate onset must be this many times louder than "
+        "the preceding 20ms average. Increase to reject more false positives from "
+        "camera electronics noise; decrease if real markers are being missed."
+    ),
+)
+@click.option("--debug", is_flag=True,
+    help="Print per-candidate validation pass/fail reasons (very verbose).")
 @click.option("--verbose", is_flag=True)
 def main(
     videos: tuple[Path, ...],
@@ -436,6 +446,8 @@ def main(
     json_out: str,
     lowpass_hz: int,
     threshold: float,
+    rise: float,
+    debug: bool,
     verbose: bool,
 ) -> None:
     """Align multiple videos using embedded FSK slate markers.
@@ -449,6 +461,21 @@ def main(
     Example:
         cheepsync-sync cam_a.mp4 cam_b.mp4 --find
         cheepsync-sync cam_a.mp4 cam_b.mp4 --output-dir ./synced
+
+    \b
+    Troubleshooting false positives (too many markers detected):
+        1. Add --debug to see why each candidate passes or fails validation.
+        2. Try --rise 8 or higher to require a sharper onset edge.
+        3. Try --threshold 10 to raise the absolute energy floor.
+        4. If your camera has electronics noise near 18kHz, try a different
+           --base-freq (e.g. 17000 or 19000) to avoid the noise band.
+
+    \b
+    Troubleshooting missed markers (0 markers detected):
+        1. Confirm the tone is audible in your recording: open in Audacity,
+           view spectrogram in the 15–21kHz band, look for a short bright stripe.
+        2. Reduce --rise (e.g. 2.0) or --threshold (e.g. 3.0).
+        3. Check --base-freq matches what cheepsync-mark used.
     """
     if not find_only:
         _require_ffmpeg()
@@ -494,6 +521,8 @@ def main(
                 base_freq=base_freq,
                 fsk_shift=fsk_shift,
                 threshold_factor=threshold,
+                rise_factor=rise,
+                debug=debug,
             )
 
         for w in caught:
