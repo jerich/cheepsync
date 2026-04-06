@@ -1,23 +1,29 @@
 """
-cheepsync-sync: detect FSK sync bursts in multiple video files and produce
-time-aligned output files.
+cheepsync-sync: detect FSK markers in video files and produce aligned output.
 
-Workflow:
-    1. Extract audio from each video via ffmpeg (piped, no temp files).
-    2. Run the cheepsync burst detector on each audio track.
-    3. Compute the time offset between every camera and the reference
-       (the camera whose recording started latest, i.e. has the highest
-       first-burst ID — it needs no prepend; all others get blank prepended).
-    4. Write an offsets.json report.
-    5. Unless --no-reencode: prepend a black/silent segment to each
-       non-reference video and apply a low-pass filter to remove sync tones.
+Two modes:
+
+  --find  (report only)
+      Detects all markers in each video, prints a table showing which marker
+      IDs appear in which files and at what time, and writes a JSON report.
+      No video re-encoding. Use this first to verify detection before committing
+      to a full re-encode.
+
+  default (prepend + filter)
+      Finds common markers across all cameras, computes the time offset for
+      each camera, prepends a black/silent segment to earlier-starting cameras,
+      applies a low-pass filter to remove sync tones, and writes output files.
+
+Sync math:
+    For any marker M detected in multiple cameras:
+        prepend_X = t_X[M] - t_ref[M]
+    where t_X[M] is the time marker M appears in camera X's recording, and
+    the reference camera is whichever camera has the smallest t[M] (it started
+    recording most recently, so it needs no prepend).
+    With multiple common markers, the median of prepend estimates is used for
+    robustness against a single misdetected marker.
 
 ffmpeg and ffprobe must be installed and on PATH.
-
-VFR video (variable frame rate, common on iPhones) is detected automatically;
-those files are re-encoded with -vsync cfr to avoid playback drift after concat.
-
-Video fps is read from each source file — no user flag needed.
 """
 
 from __future__ import annotations
@@ -37,7 +43,6 @@ import numpy as np
 
 from cheepsync.signal import (
     DEFAULT_BASE_FREQ,
-    DEFAULT_BURST_INTERVAL,
     DEFAULT_FSK_SHIFT,
     DEFAULT_SAMPLE_RATE,
     analyze_audio,
@@ -48,26 +53,20 @@ from cheepsync.signal import (
 # ---------------------------------------------------------------------------
 
 def _require_ffmpeg() -> None:
-    """Exit with a clear error if ffmpeg or ffprobe are not on PATH."""
     missing = [b for b in ("ffmpeg", "ffprobe") if shutil.which(b) is None]
     if missing:
         click.echo(
             f"Error: {', '.join(missing)} not found. "
-            "Install ffmpeg (https://ffmpeg.org/download.html) and ensure it is on PATH.",
+            "Install ffmpeg and ensure it is on PATH.",
             err=True,
         )
         sys.exit(1)
 
 
 def get_video_metadata(video_path: Path) -> dict:
-    """Return basic metadata for a video file via ffprobe.
-
-    Keys: duration (float, seconds), fps (float), width (int), height (int),
-          vcodec (str), acodec (str), arate (int), is_vfr (bool).
-    """
+    """Return basic metadata for a video file via ffprobe."""
     cmd = [
-        "ffprobe",
-        "-v", "quiet",
+        "ffprobe", "-v", "quiet",
         "-print_format", "json",
         "-show_streams",
         str(video_path),
@@ -78,52 +77,47 @@ def get_video_metadata(video_path: Path) -> dict:
 
     data = json.loads(result.stdout)
     streams = data.get("streams", [])
-
     video_stream = next((s for s in streams if s.get("codec_type") == "video"), None)
     audio_stream = next((s for s in streams if s.get("codec_type") == "audio"), None)
 
     def parse_fps(rate_str: str) -> float:
-        """Parse '30000/1001' or '30' style strings."""
         if "/" in rate_str:
             num, den = rate_str.split("/")
             return float(num) / float(den) if float(den) else 0.0
         return float(rate_str)
 
-    fps = 0.0
-    is_vfr = False
+    fps = is_vfr = False
     width = height = 0
     vcodec = ""
     duration = 0.0
+    fps = 0.0
 
     if video_stream:
         r_fps = parse_fps(video_stream.get("r_frame_rate", "0/1"))
         avg_fps = parse_fps(video_stream.get("avg_frame_rate", "0/1"))
         fps = avg_fps if avg_fps > 0 else r_fps
-        # VFR if r_frame_rate and avg_frame_rate differ by more than 1%
-        if r_fps > 0 and avg_fps > 0 and abs(r_fps - avg_fps) / r_fps > 0.01:
-            is_vfr = True
+        is_vfr = bool(r_fps > 0 and avg_fps > 0 and abs(r_fps - avg_fps) / r_fps > 0.01)
         width = int(video_stream.get("width", 0))
         height = int(video_stream.get("height", 0))
         vcodec = video_stream.get("codec_name", "")
-        duration_str = video_stream.get("duration") or video_stream.get("tags", {}).get("DURATION")
-        if duration_str:
+        dur_str = video_stream.get("duration") or video_stream.get("tags", {}).get("DURATION")
+        if dur_str:
             try:
-                duration = float(duration_str)
+                duration = float(dur_str)
             except ValueError:
                 pass
 
     acodec = ""
-    arate = 48000
+    arate = 48_000
     if audio_stream:
         acodec = audio_stream.get("codec_name", "")
         try:
-            arate = int(audio_stream.get("sample_rate", 48000))
+            arate = int(audio_stream.get("sample_rate", 48_000))
         except (ValueError, TypeError):
-            arate = 48000
+            arate = 48_000
         if duration == 0.0:
-            dur_str = audio_stream.get("duration", "0")
             try:
-                duration = float(dur_str)
+                duration = float(audio_stream.get("duration", "0"))
             except ValueError:
                 pass
 
@@ -143,19 +137,12 @@ def extract_audio_to_numpy(
     video_path: Path,
     sample_rate: int = DEFAULT_SAMPLE_RATE,
 ) -> np.ndarray:
-    """Extract mono audio from a video file as a float32 numpy array.
-
-    Uses ffmpeg with pipe output — no temp files.
-    Memory: ~690 MB per hour at 48kHz mono float32. Fine for typical shoots.
-    """
+    """Extract mono audio from a video file as a float32 numpy array via ffmpeg pipe."""
     cmd = [
-        "ffmpeg",
-        "-i", str(video_path),
-        "-vn",              # drop video
-        "-ac", "1",         # downmix to mono
+        "ffmpeg", "-i", str(video_path),
+        "-vn", "-ac", "1",
         "-ar", str(sample_rate),
-        "-f", "f32le",      # raw float32 little-endian
-        "pipe:1",
+        "-f", "f32le", "pipe:1",
     ]
     result = subprocess.run(cmd, capture_output=True)
     if result.returncode != 0:
@@ -167,94 +154,149 @@ def extract_audio_to_numpy(
 
 
 # ---------------------------------------------------------------------------
-# Offset computation
+# Sync offset computation
 # ---------------------------------------------------------------------------
 
 def compute_sync_offsets(
     detections: dict[str, list[tuple[float, int]]],
-    burst_interval: float = DEFAULT_BURST_INTERVAL,
 ) -> dict:
-    """Compute per-camera prepend durations from burst detection results.
+    """Compute per-camera prepend durations from marker detection results.
 
-    Strategy:
-        For each burst detection (t_in_recording, burst_id), we can estimate
-        when the camera started recording relative to the generator:
+    For each marker M detected in multiple cameras:
+        prepend_X = t_X[M] - t_ref[M]
 
-            T_start = burst_id * burst_interval - t_in_recording
+    where t_ref is the camera in which M appears earliest (that camera
+    started recording most recently and needs no prepend).
 
-        Taking the median across all detected bursts for each camera gives a
-        robust estimate even if a few bursts are missed or misdetected.
+    With multiple common markers, the median of individual prepend estimates
+    is used for robustness.
 
-        The reference camera is the one with the highest T_start (it started
-        recording latest, so it needs no blank prepended). All other cameras
-        are prepended by (T_start_ref - T_start_cam) seconds.
-
-    Confidence is based on the number of burst detections per camera:
-        high   ≥ 20 bursts
-        medium  5 – 19 bursts
-        low    < 5 bursts (warn; output may be inaccurate)
-
-    Returns a dict suitable for JSON serialisation.
+    Confidence (based on number of markers detected in every camera):
+        high    ≥ 3 universal markers
+        medium  2 universal markers
+        low     1 universal marker
+        error   0 universal markers
     """
     names = list(detections.keys())
-
     if len(names) < 2:
         raise ValueError("Need at least 2 video files to compute sync offsets.")
 
-    # Estimate T_start for every camera
-    t_starts: dict[str, float] = {}
-    burst_counts: dict[str, int] = {}
-    for name, bursts in detections.items():
-        if not bursts:
-            t_starts[name] = 0.0
-            burst_counts[name] = 0
-            continue
-        estimates = [bid * burst_interval - t for t, bid in bursts]
-        t_starts[name] = float(median(estimates))
-        burst_counts[name] = len(bursts)
+    # Build per-camera lookup: {marker_id: time_in_recording}
+    id_to_time: dict[str, dict[int, float]] = {
+        name: {mid: t for t, mid in bursts}
+        for name, bursts in detections.items()
+    }
 
-    # Reference = camera that started recording latest (highest T_start)
-    reference = max(names, key=lambda n: t_starts[n])
-    t_ref = t_starts[reference]
+    # Universal markers: present in ALL cameras
+    sets = [set(d.keys()) for d in id_to_time.values()]
+    universal_ids = set.intersection(*sets)
 
+    if not universal_ids:
+        raise ValueError(
+            "No marker was detected in all cameras. "
+            "Run with --find to see which markers were found in each file."
+        )
+
+    # Reference = camera with the smallest average appearance time for universal markers
+    # (it started recording most recently)
+    def avg_marker_time(name: str) -> float:
+        return sum(id_to_time[name][mid] for mid in universal_ids) / len(universal_ids)
+
+    reference = min(names, key=avg_marker_time)
+
+    # Compute prepend for each camera
     offsets: dict[str, dict] = {}
     for name in names:
-        bursts = detections[name]
-        first_bid = min((bid for _, bid in bursts), default=0)
-
         if name == reference:
             offsets[name] = {
                 "prepend_seconds": 0.0,
-                "first_burst_id": first_bid,
-                "burst_count": burst_counts[name],
+                "marker_count": len(detections[name]),
             }
-        else:
-            prepend = t_ref - t_starts[name]
-            offsets[name] = {
-                "prepend_seconds": max(0.0, prepend),
-                "first_burst_id": first_bid,
-                "burst_count": burst_counts[name],
-            }
+            continue
 
-    min_bursts = min(burst_counts.values()) if burst_counts else 0
-    if min_bursts < 5:
-        confidence = "low"
-    elif min_bursts < 20:
-        confidence = "medium"
-    else:
-        confidence = "high"
+        prepend_estimates = [
+            id_to_time[name][mid] - id_to_time[reference][mid]
+            for mid in universal_ids
+        ]
+        prepend = float(median(prepend_estimates))
+        offsets[name] = {
+            "prepend_seconds": max(0.0, prepend),
+            "marker_count": len(detections[name]),
+        }
+
+    n_universal = len(universal_ids)
+    confidence = "high" if n_universal >= 3 else "medium" if n_universal == 2 else "low"
 
     return {
         "reference": reference,
-        "burst_interval_seconds": burst_interval,
+        "universal_marker_ids": sorted(universal_ids),
         "confidence": confidence,
-        "min_burst_count": min_bursts,
         "offsets": offsets,
     }
 
 
 # ---------------------------------------------------------------------------
-# Video re-encoding
+# Find-mode report
+# ---------------------------------------------------------------------------
+
+def build_find_report(
+    detections: dict[str, list[tuple[float, int]]],
+    session_log: Optional[dict],
+) -> dict:
+    """Build a marker presence table across all videos."""
+    names = list(detections.keys())
+
+    # All marker IDs found in any file
+    all_ids: set[int] = set()
+    id_to_time: dict[str, dict[int, float]] = {}
+    for name, bursts in detections.items():
+        d = {mid: t for t, mid in bursts}
+        id_to_time[name] = d
+        all_ids.update(d.keys())
+
+    rows = []
+    for mid in sorted(all_ids):
+        times = {name: id_to_time[name].get(mid) for name in names}
+        present_in = [n for n, t in times.items() if t is not None]
+        row: dict = {
+            "marker_id": mid,
+            "times": {Path(n).name: (f"{t:.3f}s" if t is not None else None)
+                      for n, t in times.items()},
+            "present_in_all": len(present_in) == len(names),
+        }
+        if session_log:
+            log_entry = next(
+                (m for m in session_log.get("markers", []) if m["id"] == mid),
+                None,
+            )
+            if log_entry:
+                row["wall_clock"] = log_entry["time"]
+        rows.append(row)
+
+    return {"files": [Path(n).name for n in names], "markers": rows}
+
+
+def print_find_table(report: dict) -> None:
+    files = report["files"]
+    col_w = max(12, max(len(f) for f in files) + 2)
+    header = f"  {'Marker':>6}  " + "  ".join(f"{f:<{col_w}}" for f in files)
+    print(header)
+    print("  " + "-" * (len(header) - 2))
+    for row in report["markers"]:
+        mid = row["marker_id"]
+        times_str = "  ".join(
+            f"{row['times'].get(f) or '—':<{col_w}}"
+            for f in files
+        )
+        universal = " ✓" if row["present_in_all"] else "  "
+        wall = f"  {row['wall_clock']}" if "wall_clock" in row else ""
+        print(f"  {mid:>6}{universal}  {times_str}{wall}")
+    n_universal = sum(1 for r in report["markers"] if r["present_in_all"])
+    print(f"\n  {n_universal} of {len(report['markers'])} marker(s) present in all files.")
+
+
+# ---------------------------------------------------------------------------
+# Video re-encoding (unchanged from original)
 # ---------------------------------------------------------------------------
 
 def prepend_blank_and_filter(
@@ -265,28 +307,16 @@ def prepend_blank_and_filter(
     lowpass_hz: int = 16_000,
     verbose: bool = False,
 ) -> None:
-    """Prepend a black/silent segment and apply a low-pass audio filter.
-
-    Produces a video file at `output_path` where:
-        - The first `prepend_seconds` seconds are black frames + silence.
-        - The original content follows.
-        - Audio is low-pass filtered at `lowpass_hz` to remove sync tones.
-
-    Video codec: copied where possible (-c:v copy) for speed and quality.
-    VFR sources force a full re-encode with -vsync cfr to avoid concat drift.
-    Audio is always re-encoded to AAC.
-    """
     fps = metadata["fps"] or 30.0
     width = metadata["width"] or 1920
     height = metadata["height"] or 1080
     arate = metadata["arate"] or 48_000
     is_vfr = metadata["is_vfr"]
 
-    # Minimum prepend = one frame; skip entirely if prepend is 0
     min_prepend = 1.0 / fps if fps > 0 else 1.0 / 30.0
     if prepend_seconds < min_prepend:
         if verbose:
-            click.echo(f"  Prepend {prepend_seconds:.3f}s < 1 frame — copying with only lowpass filter")
+            click.echo(f"  Prepend {prepend_seconds:.3f}s < 1 frame — applying only lowpass filter")
         _apply_lowpass_only(video_path, output_path, lowpass_hz, is_vfr, verbose)
         return
 
@@ -295,11 +325,10 @@ def prepend_blank_and_filter(
         blank_path = tmp / "blank.mp4"
         concat_list = tmp / "concat.txt"
 
-        # Step 1: generate black/silent blank clip
         if verbose:
             click.echo(f"  Generating {prepend_seconds:.3f}s blank clip …")
 
-        blank_cmd = [
+        _run_ffmpeg([
             "ffmpeg", "-y",
             "-f", "lavfi",
             "-i", f"color=black:size={width}x{height}:rate={fps:.6f}:duration={prepend_seconds:.6f}",
@@ -309,30 +338,24 @@ def prepend_blank_and_filter(
             "-c:a", "aac", "-b:a", "32k",
             "-t", f"{prepend_seconds:.6f}",
             str(blank_path),
-        ]
-        _run_ffmpeg(blank_cmd, verbose)
+        ], verbose)
 
-        # Step 2: write concat list
         concat_list.write_text(
             f"file '{blank_path}'\nfile '{video_path.resolve()}'\n"
         )
 
-        # Step 3: concat + lowpass
         if verbose:
             click.echo(f"  Concatenating and filtering → {output_path.name} …")
 
-        v_codec_args = ["-c:v", "libx264", "-preset", "fast", "-vsync", "cfr"] if is_vfr else ["-c:v", "copy"]
-
-        concat_cmd = [
+        v_codec = ["-c:v", "libx264", "-preset", "fast", "-vsync", "cfr"] if is_vfr else ["-c:v", "copy"]
+        _run_ffmpeg([
             "ffmpeg", "-y",
-            "-f", "concat", "-safe", "0",
-            "-i", str(concat_list),
-            *v_codec_args,
+            "-f", "concat", "-safe", "0", "-i", str(concat_list),
+            *v_codec,
             "-af", f"lowpass=f={lowpass_hz}",
             "-c:a", "aac", "-b:a", "192k",
             str(output_path),
-        ]
-        _run_ffmpeg(concat_cmd, verbose)
+        ], verbose)
 
 
 def _apply_lowpass_only(
@@ -342,24 +365,18 @@ def _apply_lowpass_only(
     is_vfr: bool,
     verbose: bool,
 ) -> None:
-    v_codec_args = ["-c:v", "libx264", "-preset", "fast", "-vsync", "cfr"] if is_vfr else ["-c:v", "copy"]
-    cmd = [
-        "ffmpeg", "-y",
-        "-i", str(video_path),
-        *v_codec_args,
+    v_codec = ["-c:v", "libx264", "-preset", "fast", "-vsync", "cfr"] if is_vfr else ["-c:v", "copy"]
+    _run_ffmpeg([
+        "ffmpeg", "-y", "-i", str(video_path),
+        *v_codec,
         "-af", f"lowpass=f={lowpass_hz}",
         "-c:a", "aac", "-b:a", "192k",
         str(output_path),
-    ]
-    _run_ffmpeg(cmd, verbose)
+    ], verbose)
 
 
 def _run_ffmpeg(cmd: list[str], verbose: bool) -> None:
-    result = subprocess.run(
-        cmd,
-        capture_output=not verbose,
-        text=False,
-    )
+    result = subprocess.run(cmd, capture_output=not verbose, text=False)
     if result.returncode != 0:
         err = result.stderr.decode(errors="replace") if result.stderr else ""
         raise RuntimeError(f"ffmpeg command failed:\n{' '.join(cmd)}\n{err.strip()}")
@@ -373,19 +390,23 @@ def _run_ffmpeg(cmd: list[str], verbose: bool) -> None:
 @click.argument("videos", nargs=-1, required=True, type=click.Path(exists=True, path_type=Path))
 @click.option(
     "--base-freq", default=DEFAULT_BASE_FREQ, show_default=True,
-    help="Base FSK frequency used during generation (Hz).",
+    help="Base FSK frequency used during marker generation (Hz).",
 )
 @click.option(
     "--fsk-shift", default=DEFAULT_FSK_SHIFT, show_default=True,
-    help="FSK frequency shift used during generation (Hz).",
-)
-@click.option(
-    "--burst-interval", default=DEFAULT_BURST_INTERVAL, show_default=True,
-    help="Burst interval used during generation (seconds).",
+    help="FSK frequency shift used during marker generation (Hz).",
 )
 @click.option(
     "--sample-rate", default=DEFAULT_SAMPLE_RATE, show_default=True,
-    help="Sample rate for audio analysis (Hz). Should match recording device.",
+    help="Sample rate for audio analysis (Hz).",
+)
+@click.option(
+    "--session-log", default=None, type=click.Path(exists=True, path_type=Path),
+    help="Optional cheepsync_*.json session log to annotate report with wall-clock times.",
+)
+@click.option(
+    "--find", "find_only", is_flag=True,
+    help="Detect and report markers only; do not re-encode video.",
 )
 @click.option(
     "--output-dir", default=".", show_default=True, type=click.Path(path_type=Path),
@@ -393,55 +414,59 @@ def _run_ffmpeg(cmd: list[str], verbose: bool) -> None:
 )
 @click.option(
     "--json-out", default="offsets.json", show_default=True,
-    help="Filename for the JSON offset report (written to --output-dir).",
+    help="Filename for JSON report (written to --output-dir).",
 )
 @click.option(
     "--lowpass-hz", default=16_000, show_default=True,
-    help="Low-pass filter cutoff for output audio (Hz). Removes sync tones.",
-)
-@click.option(
-    "--no-reencode", is_flag=True,
-    help="Output JSON report only; skip video re-encoding.",
+    help="Low-pass filter cutoff for output audio (Hz).",
 )
 @click.option(
     "--threshold", default=5.0, show_default=True,
-    help="Burst detection threshold factor (noise_floor × factor). "
-         "Increase if false positives; decrease if bursts are missed.",
+    help="Detection threshold factor (noise_floor × factor).",
 )
 @click.option("--verbose", is_flag=True)
 def main(
     videos: tuple[Path, ...],
     base_freq: float,
     fsk_shift: float,
-    burst_interval: float,
     sample_rate: int,
+    session_log: Optional[Path],
+    find_only: bool,
     output_dir: Path,
     json_out: str,
     lowpass_hz: int,
-    no_reencode: bool,
     threshold: float,
     verbose: bool,
 ) -> None:
-    """Align multiple videos using embedded FSK sync bursts.
+    """Align multiple videos using embedded FSK slate markers.
 
-    Detects cheepsync bursts in each VIDEO file, computes inter-camera offsets,
-    writes an offset JSON report, and (unless --no-reencode) produces re-encoded
-    video files with blank video prepended and sync tones filtered out.
-
-    The --base-freq, --fsk-shift, and --burst-interval values must match those
-    used when running cheepsync-gen during the recording session.
+    \b
+    Modes:
+        --find          Show detected markers per file; no re-encoding.
+        (default)       Compute offsets and prepend blank video to align.
 
     \b
     Example:
-        cheepsync-sync cam_a.mp4 cam_b.mp4 cam_c.mp4 --output-dir ./synced
+        cheepsync-sync cam_a.mp4 cam_b.mp4 --find
+        cheepsync-sync cam_a.mp4 cam_b.mp4 --output-dir ./synced
     """
-    _require_ffmpeg()
+    if not find_only:
+        _require_ffmpeg()
 
     output_dir = output_dir.resolve()
     output_dir.mkdir(parents=True, exist_ok=True)
 
+    # Load optional session log
+    log_data: Optional[dict] = None
+    if session_log:
+        log_data = json.loads(session_log.read_text())
+        click.echo(
+            f"Session log: {session_log.name}  "
+            f"({len(log_data.get('markers', []))} markers logged)"
+        )
+
     # -----------------------------------------------------------------------
-    # Step 1: Detect bursts in each video
+    # Detect markers in each video
     # -----------------------------------------------------------------------
     detections: dict[str, list[tuple[float, int]]] = {}
     metadatas: dict[str, dict] = {}
@@ -450,113 +475,106 @@ def main(
         video = video.resolve()
         click.echo(f"Analysing {video.name} …")
 
-        meta = get_video_metadata(video)
-        metadatas[str(video)] = meta
-
-        if verbose:
-            click.echo(
-                f"  {meta['width']}x{meta['height']} @ {meta['fps']:.2f}fps  "
-                f"{'VFR ' if meta['is_vfr'] else ''}"
-                f"duration={meta['duration']:.1f}s"
-            )
+        if not find_only:
+            meta = get_video_metadata(video)
+            metadatas[str(video)] = meta
+            if verbose:
+                click.echo(
+                    f"  {meta['width']}x{meta['height']} @ {meta['fps']:.2f}fps"
+                    f"{'  VFR' if meta['is_vfr'] else ''}  "
+                    f"duration={meta['duration']:.1f}s"
+                )
 
         with warnings.catch_warnings(record=True) as caught:
             warnings.simplefilter("always")
             audio = extract_audio_to_numpy(video, sample_rate)
-            bursts = analyze_audio(
+            markers = analyze_audio(
                 audio,
                 sample_rate=sample_rate,
                 base_freq=base_freq,
                 fsk_shift=fsk_shift,
-                burst_interval=burst_interval,
                 threshold_factor=threshold,
             )
 
         for w in caught:
             click.echo(f"  Warning: {w.message}", err=True)
 
-        if not bursts:
+        if not markers:
             click.echo(
-                f"  Warning: no sync bursts detected in {video.name}. "
-                "Check --base-freq matches the generator setting, or try --threshold.",
+                f"  Warning: no markers detected in {video.name}. "
+                "Check --base-freq or try adjusting --threshold.",
                 err=True,
             )
         else:
-            first_t, first_id = bursts[0]
-            last_t, last_id = bursts[-1]
-            click.echo(
-                f"  Detected {len(bursts)} bursts  "
-                f"(IDs {first_id}–{last_id},  "
-                f"t={first_t:.2f}s–{last_t:.2f}s)"
-            )
+            ids = [mid for _, mid in markers]
+            click.echo(f"  Found {len(markers)} marker(s): IDs {ids}")
 
-        detections[str(video)] = bursts
+        detections[str(video)] = markers
 
     # -----------------------------------------------------------------------
-    # Step 2: Compute offsets
+    # --find mode: print table and write JSON, then exit
+    # -----------------------------------------------------------------------
+    if find_only:
+        report = build_find_report(detections, log_data)
+        print()
+        print_find_table(report)
+        json_path = output_dir / json_out
+        json_path.write_text(json.dumps(report, indent=2))
+        click.echo(f"\nReport written to {json_path}")
+        return
+
+    # -----------------------------------------------------------------------
+    # Compute offsets
     # -----------------------------------------------------------------------
     click.echo("\nComputing sync offsets …")
     try:
-        offset_report = compute_sync_offsets(detections, burst_interval)
+        offset_report = compute_sync_offsets(detections)
     except ValueError as e:
         click.echo(f"Error: {e}", err=True)
         sys.exit(1)
 
     confidence = offset_report["confidence"]
-    n_bursts = offset_report["min_burst_count"]
     ref = Path(offset_report["reference"]).name
+    universal = offset_report["universal_marker_ids"]
     click.echo(
         f"Reference camera: {ref}  |  confidence: {confidence}  |  "
-        f"min bursts detected: {n_bursts}"
+        f"universal markers: {universal}"
     )
     if confidence == "low":
         click.echo(
-            "Warning: low confidence sync. Consider recording longer or "
-            "checking that sync tones are audible to the cameras.",
+            "Warning: only 1 common marker found. "
+            "Press the button more than once during future shoots for redundancy.",
             err=True,
         )
 
     for path_str, info in offset_report["offsets"].items():
-        prepend = info["prepend_seconds"]
-        name = Path(path_str).name
-        click.echo(f"  {name}:  prepend {prepend:.3f}s")
+        click.echo(f"  {Path(path_str).name}:  prepend {info['prepend_seconds']:.3f}s")
 
-    # -----------------------------------------------------------------------
-    # Step 3: Write JSON report
-    # -----------------------------------------------------------------------
+    # Write JSON report
     json_path = output_dir / json_out
-    # Make paths relative for portability
-    portable_report = dict(offset_report)
-    portable_report["offsets"] = {
-        Path(k).name: v for k, v in offset_report["offsets"].items()
-    }
-    portable_report["reference"] = Path(offset_report["reference"]).name
-    json_path.write_text(json.dumps(portable_report, indent=2))
+    portable = dict(offset_report)
+    portable["offsets"] = {Path(k).name: v for k, v in offset_report["offsets"].items()}
+    portable["reference"] = Path(offset_report["reference"]).name
+    if log_data:
+        portable["session_log"] = session_log.name  # type: ignore[union-attr]
+    json_path.write_text(json.dumps(portable, indent=2))
     click.echo(f"\nOffset report written to {json_path}")
 
     # -----------------------------------------------------------------------
-    # Step 4: Re-encode
+    # Re-encode
     # -----------------------------------------------------------------------
-    if no_reencode:
-        click.echo("Skipping re-encode (--no-reencode).")
-        return
-
     click.echo("\nRe-encoding …")
     for path_str, info in offset_report["offsets"].items():
         video_path = Path(path_str)
         prepend = info["prepend_seconds"]
-        stem = video_path.stem
-        suffix = video_path.suffix or ".mp4"
-        out_path = output_dir / f"{stem}_synced{suffix}"
-        meta = metadatas[path_str]
-
+        out_path = output_dir / f"{video_path.stem}_synced{video_path.suffix or '.mp4'}"
         click.echo(f"  {video_path.name} → {out_path.name}  (prepend {prepend:.3f}s)")
         try:
             prepend_blank_and_filter(
                 video_path=video_path,
                 prepend_seconds=prepend,
                 output_path=out_path,
-                metadata=meta,
+                metadata=metadatas[path_str],
                 lowpass_hz=lowpass_hz,
                 verbose=verbose,
             )
