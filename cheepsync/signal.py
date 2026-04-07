@@ -64,7 +64,10 @@ _NUM_BITS = 8
 MARKER_DURATION = _SYNC_PULSE_DUR + _GAP_DUR + _NUM_BITS * _BIT_DUR  # 0.200 s
 
 # Detection parameters
-MIN_MARKER_SPACING = 0.5   # seconds — minimum time between button presses
+# Minimum spacing between detected markers.  The marker itself is 200ms, so
+# 250ms gives a 50ms guard band — enough to detect presses ~300–340ms apart
+# (a natural rapid-tap rate) while preventing the same marker triggering twice.
+MIN_MARKER_SPACING = 0.25   # seconds (was 0.5; real-world rapid presses can be ~340ms apart)
 
 
 # ---------------------------------------------------------------------------
@@ -168,7 +171,7 @@ def find_marker_onsets(
     window_ms: float = 5.0,
     threshold_factor: float = 5.0,
     min_spacing_sec: float = MIN_MARKER_SPACING,
-    rise_factor: float = 4.0,
+    rise_factor: float = 3.0,
     lookback_windows: int = 4,
 ) -> list[int]:
     """Detect marker onset candidates in an RMS envelope array.
@@ -351,7 +354,7 @@ def analyze_audio(
     fsk_shift: float = DEFAULT_FSK_SHIFT,
     threshold_factor: float = 5.0,
     window_ms: float = 5.0,
-    rise_factor: float = 4.0,
+    rise_factor: float = 3.0,
     debug: bool = False,
 ) -> list[tuple[float, int]]:
     """Detect and decode all FSK markers in an audio array.

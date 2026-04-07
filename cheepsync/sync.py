@@ -425,7 +425,7 @@ def _run_ffmpeg(cmd: list[str], verbose: bool) -> None:
     help="Absolute detection threshold factor (noise_floor × factor).",
 )
 @click.option(
-    "--rise", default=4.0, show_default=True,
+    "--rise", default=3.0, show_default=True,
     help=(
         "Rising-edge factor: candidate onset must be this many times louder than "
         "the preceding 20ms average. Increase to reject more false positives from "
