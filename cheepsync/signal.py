@@ -6,24 +6,14 @@ making them independently testable without audio hardware or video files.
 
 Marker signal structure (one shot per button press):
     [30ms sync pulse @ base_freq]
-    [10ms silence gap]                ← increased to 10ms for reliable gap detection
+    [10ms silence gap]
     [8 FSK bits × 20ms each: base_freq=0, base_freq+fsk_shift=1]
     = 200ms total
 
 The 8-bit marker ID allows 256 unique markers per session.
 
-Detection strategy — three-stage validation:
-    1. Rising edge: current RMS energy must be significantly higher than the
-       preceding 20ms average (rejects sustained camera electronics noise).
-    2. Gap silence: after the 30ms sync pulse, energy must drop substantially
-       (rejects any signal that doesn't have the expected quiet gap).
-    3. Frequency purity: the sync pulse FFT must show energy primarily at
-       base_freq, not at base_freq+fsk_shift (rejects broadband noise and
-       signals at the wrong frequency).
-
-Consumer cameras often emit 15–20kHz electronics noise that can exceed a
-simple energy threshold. These structural checks reliably reject such noise
-because sustained tones have no onset edge and no gap.
+Detection: highpass filter at base_freq, RMS envelope, threshold onset
+detection, FSK decode at each onset.
 """
 
 from __future__ import annotations
@@ -39,35 +29,21 @@ from scipy import signal as sp_signal
 # Defaults
 # ---------------------------------------------------------------------------
 
-DEFAULT_BASE_FREQ: float = 18_000.0   # Hz — configurable, see speaker note below
+DEFAULT_BASE_FREQ: float = 18_000.0   # Hz
 DEFAULT_FSK_SHIFT: float = 500.0      # Hz
 DEFAULT_SAMPLE_RATE: int = 48_000     # Hz
 
-# Speaker/mic note:
-#   Small speaker drivers (e.g. Pirate Audio) roll off above 12–14kHz.
-#   Consumer camera mics vary: some pick up 18kHz well, others attenuate above
-#   15kHz. If detection is unreliable, step --base-freq DOWN in 500Hz increments.
-#   Use Audacity's spectrogram (band 15–21kHz) to confirm the tone is present
-#   in recordings before troubleshooting detection thresholds.
-#
-#   Camera electronics noise near 18–20kHz is common. If false positives
-#   persist after raising --threshold, try a different --base-freq that does
-#   not coincide with your camera's noise floor.
-
 # Marker timing constants (seconds)
 _SYNC_PULSE_DUR = 0.030   # 30 ms
-_GAP_DUR = 0.010          # 10 ms (gap after sync pulse — must be clearly silent)
+_GAP_DUR = 0.010          # 10 ms
 _BIT_DUR = 0.020          # 20 ms per FSK bit
 _NUM_BITS = 8
 
 # Total marker duration: 30 + 10 + 8×20 = 200ms
 MARKER_DURATION = _SYNC_PULSE_DUR + _GAP_DUR + _NUM_BITS * _BIT_DUR  # 0.200 s
 
-# Detection parameters
-# Minimum spacing between detected markers.  The marker itself is 200ms, so
-# 250ms gives a 50ms guard band — enough to detect presses ~300–340ms apart
-# (a natural rapid-tap rate) while preventing the same marker triggering twice.
-MIN_MARKER_SPACING = 0.25   # seconds (was 0.5; real-world rapid presses can be ~340ms apart)
+# Minimum spacing between detected markers (200ms marker + 50ms guard).
+MIN_MARKER_SPACING = 0.25   # seconds
 
 
 # ---------------------------------------------------------------------------
@@ -114,10 +90,10 @@ def encode_marker(
 
     segments: list[npt.NDArray[np.float32]] = []
 
-    # Sync pulse — always at base_freq (purity check depends on this)
+    # Sync pulse
     segments.append(make_tone(base_freq, _SYNC_PULSE_DUR, sample_rate, amplitude))
 
-    # Silence gap — must be quiet for gap validation
+    # Silence gap
     gap_n = int(_GAP_DUR * sample_rate)
     segments.append(np.zeros(gap_n, dtype=np.float32))
 
@@ -134,22 +110,16 @@ def encode_marker(
 # Analysis helpers
 # ---------------------------------------------------------------------------
 
-def bandpass_filter(
+def highpass_filter(
     audio: npt.NDArray[np.float32],
     sample_rate: int,
-    low_hz: float,
-    high_hz: float,
+    cutoff_hz: float,
     order: int = 4,
 ) -> npt.NDArray[np.float32]:
-    """Butterworth bandpass via SOS form (numerically stable near Nyquist).
-
-    At 48kHz, 18–20kHz is 0.75–0.833 of Nyquist — the standard ba-form
-    transfer function is ill-conditioned there; SOS is mandatory.
-    """
+    """Butterworth highpass via second-order sections (stable near Nyquist)."""
     nyq = sample_rate / 2.0
-    low = low_hz / nyq
-    high = min(high_hz / nyq, 0.999)
-    sos = sp_signal.butter(order, [low, high], btype="band", output="sos")
+    wn = min(cutoff_hz / nyq, 0.999)
+    sos = sp_signal.butter(order, wn, btype="high", output="sos")
     return sp_signal.sosfilt(sos, audio.astype(np.float64)).astype(np.float32)
 
 
@@ -171,24 +141,11 @@ def find_marker_onsets(
     window_ms: float = 5.0,
     threshold_factor: float = 3.0,
     min_spacing_sec: float = MIN_MARKER_SPACING,
-    rise_factor: float = 2.0,
-    lookback_windows: int = 4,
 ) -> list[int]:
-    """Detect marker onset candidates in an RMS envelope array.
+    """Detect marker onsets in an RMS envelope.
 
-    Two-condition detection (both must be satisfied):
-
-    1. Absolute threshold: envelope[i] > median(quiet_half) × threshold_factor
-       — the classic noise-floor test.  Default 3× is intentionally lenient;
-       the gap-silence check in _validate_onset is the primary false-positive
-       gate, so we prefer not to miss real markers here.
-
-    2. Rising edge: envelope[i] > mean(envelope[i-lookback_windows : i]) × rise_factor
-       — the current window must be significantly louder than the preceding
-       20ms (4 × 5ms lookback).  Default 2× handles environments with
-       significant broadband ambient noise (roller rink, outdoors, etc.).
-       Camera electronics noise that isn't pulsed shows a rise ratio of ~1
-       and is still rejected; the gap check handles pulsed bursts.
+    Threshold = median(lower 50% of envelope) × threshold_factor.
+    After each detection, skip min_spacing_sec (refractory period).
 
     Returns onset indices in envelope-sample units.
     """
@@ -206,98 +163,12 @@ def find_marker_onsets(
     i = 0
     while i < len(envelope):
         if envelope[i] > threshold:
-            # Rising edge check
-            lb_start = max(0, i - lookback_windows)
-            if lb_start < i:
-                preceding_mean = float(np.mean(envelope[lb_start:i]))
-            else:
-                preceding_mean = 0.0
-
-            # Accept if: preceding is silent OR current is rise_factor× louder
-            is_rising = (
-                preceding_mean < threshold * 0.1
-                or envelope[i] / (preceding_mean + 1e-12) >= rise_factor
-            )
-
-            if is_rising:
-                onsets.append(i)
-                i += refractory_samples
-            else:
-                i += 1
+            onsets.append(i)
+            i += refractory_samples
         else:
             i += 1
 
     return onsets
-
-
-def _validate_onset(
-    filtered_audio: npt.NDArray[np.float32],
-    onset_sample: int,
-    sample_rate: int,
-    base_freq: float,
-    fsk_shift: float,
-    min_purity_ratio: float = 2.0,
-    max_gap_ratio: float = 0.6,
-) -> tuple[bool, str]:
-    """Structural validation of a candidate marker onset.
-
-    Checks (both must pass):
-
-    1. Gap silence: the 10ms gap after the 30ms sync pulse must be significantly
-       quieter than the sync pulse itself. Ratio must be < max_gap_ratio.
-       Rejects: sustained tones, camera noise that isn't pulsed.
-
-    2. Frequency purity: within the 30ms sync pulse, energy at base_freq must
-       be at least min_purity_ratio × the energy at base_freq+fsk_shift.
-       The sync pulse is always at base_freq only, so broadband noise or a
-       signal at the wrong frequency fails this check.
-
-    Returns (passed: bool, reason: str).
-    """
-    sync_n = int(_SYNC_PULSE_DUR * sample_rate)
-    gap_n = int(_GAP_DUR * sample_rate)
-
-    sync_end = onset_sample + sync_n
-    gap_end = sync_end + gap_n
-
-    if gap_end > len(filtered_audio):
-        return False, "truncated"
-
-    # --- 1. Gap silence check ---
-    sync_rms = float(np.sqrt(np.mean(
-        filtered_audio[onset_sample:sync_end].astype(np.float64) ** 2
-    )))
-    gap_rms = float(np.sqrt(np.mean(
-        filtered_audio[sync_end:gap_end].astype(np.float64) ** 2
-    )))
-
-    if sync_rms < 1e-10:
-        return False, "sync pulse has no energy"
-
-    gap_ratio = gap_rms / sync_rms
-    if gap_ratio > max_gap_ratio:
-        return False, f"gap not silent (gap/sync RMS = {gap_ratio:.2f} > {max_gap_ratio})"
-
-    # --- 2. Frequency purity check ---
-    sync_window = filtered_audio[onset_sample:sync_end].astype(np.float64)
-    sync_window = sync_window * np.hanning(len(sync_window))
-
-    fft_n = 1
-    while fft_n < len(sync_window):
-        fft_n <<= 1
-    spectrum = np.abs(np.fft.rfft(sync_window, n=fft_n))
-    freqs = np.fft.rfftfreq(fft_n, d=1.0 / sample_rate)
-
-    bin0 = int(np.argmin(np.abs(freqs - base_freq)))
-    bin1 = int(np.argmin(np.abs(freqs - (base_freq + fsk_shift))))
-
-    e0 = spectrum[bin0]
-    e1 = spectrum[bin1]
-
-    if e1 > 0 and e0 / e1 < min_purity_ratio:
-        return False, f"sync pulse not pure (base/shift ratio = {e0/e1:.2f} < {min_purity_ratio})"
-
-    return True, "ok"
 
 
 def decode_marker(
@@ -307,7 +178,7 @@ def decode_marker(
     base_freq: float = DEFAULT_BASE_FREQ,
     fsk_shift: float = DEFAULT_FSK_SHIFT,
 ) -> Optional[int]:
-    """Decode the 8-bit FSK marker ID from a validated onset.
+    """Decode the 8-bit FSK marker ID from an onset position.
 
     Skips the 30ms sync pulse + 10ms gap, then reads 8 FSK bits of 20ms each.
     Returns the decoded integer (0–255), or None if the recording is truncated.
@@ -354,27 +225,20 @@ def analyze_audio(
     fsk_shift: float = DEFAULT_FSK_SHIFT,
     threshold_factor: float = 3.0,
     window_ms: float = 5.0,
-    rise_factor: float = 2.0,
-    max_gap_ratio: float = 0.6,
     debug: bool = False,
 ) -> list[tuple[float, int]]:
     """Detect and decode all FSK markers in an audio array.
 
     Pipeline:
-        1. Bandpass filter around the two FSK tones
+        1. Highpass filter at base_freq to isolate the sync signal band
         2. Compute RMS envelope
-        3. Find candidate onsets (absolute threshold + rising-edge condition)
-        4. Structural validation: gap silence + sync pulse frequency purity
-        5. Decode 8-bit ID from validated onsets
-        6. Deduplicate: keep first occurrence of each marker_id
+        3. Simple threshold onset detection
+        4. Decode 8-bit ID from each onset
+        5. Deduplicate: keep first occurrence of each marker_id
 
     Returns list of (absolute_time_seconds, marker_id) sorted by time.
-
-    Set debug=True to print validation pass/fail reasons for every candidate.
     """
-    low_hz = max(1.0, base_freq - 300.0)
-    high_hz = base_freq + fsk_shift + 300.0
-    filtered = bandpass_filter(audio, sample_rate, low_hz, high_hz)
+    filtered = highpass_filter(audio, sample_rate, base_freq)
 
     envelope = compute_envelope(filtered, sample_rate, window_ms)
 
@@ -382,8 +246,13 @@ def analyze_audio(
         envelope,
         window_ms=window_ms,
         threshold_factor=threshold_factor,
-        rise_factor=rise_factor,
     )
+
+    if debug:
+        sorted_env = np.sort(envelope)
+        nf = float(np.median(sorted_env[: max(1, len(sorted_env) // 2)]))
+        print(f"    noise_floor={nf:.6f}  threshold={nf * threshold_factor:.6f}  "
+              f"candidates={len(onset_env_indices)}")
 
     window_n = max(1, int(window_ms * 1e-3 * sample_rate))
     onset_audio_samples = [idx * window_n for idx in onset_env_indices]
@@ -391,18 +260,13 @@ def analyze_audio(
     raw: list[tuple[float, int]] = []
     for onset in onset_audio_samples:
         t = onset / sample_rate
-        passed, reason = _validate_onset(filtered, onset, sample_rate, base_freq, fsk_shift,
-                                           max_gap_ratio=max_gap_ratio)
-        if debug:
-            print(f"    onset t={t:.3f}s → validation: {reason}")
-        if not passed:
-            continue
-
         marker_id = decode_marker(filtered, onset, sample_rate, base_freq, fsk_shift)
         if marker_id is None:
             if debug:
-                print(f"    onset t={t:.3f}s → decode: truncated")
+                print(f"    onset t={t:.3f}s → truncated")
             continue
+        if debug:
+            print(f"    onset t={t:.3f}s → marker {marker_id}")
         raw.append((t, marker_id))
 
     if not raw:

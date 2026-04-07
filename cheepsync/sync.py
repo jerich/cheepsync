@@ -304,7 +304,7 @@ def prepend_blank_and_filter(
     prepend_seconds: float,
     output_path: Path,
     metadata: dict,
-    lowpass_hz: int = 16_000,
+    lowpass_hz: int = 17_500,
     verbose: bool = False,
 ) -> None:
     fps = metadata["fps"] or 30.0
@@ -417,35 +417,19 @@ def _run_ffmpeg(cmd: list[str], verbose: bool) -> None:
     help="Filename for JSON report (written to --output-dir).",
 )
 @click.option(
-    "--lowpass-hz", default=16_000, show_default=True,
+    "--lowpass-hz", default=17_500, show_default=True,
     help="Low-pass filter cutoff for output audio (Hz).",
 )
 @click.option(
     "--threshold", default=3.0, show_default=True,
     help=(
-        "Absolute detection threshold factor (noise_floor × factor). "
+        "Detection threshold factor (noise_floor × factor). "
         "Lower values catch more markers in noisy environments; higher values "
-        "reduce false-positive candidates (gap check handles most FP anyway)."
-    ),
-)
-@click.option(
-    "--rise", default=2.0, show_default=True,
-    help=(
-        "Rising-edge factor: onset must be this many times louder than the "
-        "preceding 20ms. Lower for noisy environments (rink, outdoors). "
-        "Raise only if camera electronics noise causes false positives."
-    ),
-)
-@click.option(
-    "--gap-ratio", default=0.6, show_default=True,
-    help=(
-        "Max gap/sync RMS ratio for structural validation. After the 30ms sync "
-        "pulse there must be a silent 10ms gap; this sets how silent. "
-        "0.6 = gap energy < 60%% of sync pulse. Raise for very loud environments."
+        "reduce false positives."
     ),
 )
 @click.option("--debug", is_flag=True,
-    help="Print per-candidate validation pass/fail reasons (very verbose).")
+    help="Print detection details for each candidate onset (verbose).")
 @click.option("--verbose", is_flag=True)
 def main(
     videos: tuple[Path, ...],
@@ -458,8 +442,6 @@ def main(
     json_out: str,
     lowpass_hz: int,
     threshold: float,
-    rise: float,
-    gap_ratio: float,
     debug: bool,
     verbose: bool,
 ) -> None:
@@ -476,19 +458,12 @@ def main(
         cheepsync-sync cam_a.mp4 cam_b.mp4 --output-dir ./synced
 
     \b
-    Troubleshooting false positives (too many markers detected):
-        1. Add --debug to see why each candidate passes or fails validation.
-        2. Try --rise 8 or higher to require a sharper onset edge.
-        3. Try --threshold 10 to raise the absolute energy floor.
-        4. If your camera has electronics noise near 18kHz, try a different
-           --base-freq (e.g. 17000 or 19000) to avoid the noise band.
-
-    \b
-    Troubleshooting missed markers (0 markers detected):
-        1. Confirm the tone is audible in your recording: open in Audacity,
-           view spectrogram in the 15–21kHz band, look for a short bright stripe.
-        2. Reduce --rise (e.g. 2.0) or --threshold (e.g. 3.0).
-        3. Check --base-freq matches what cheepsync-mark used.
+    Troubleshooting:
+        Too many markers: raise --threshold (e.g. 5.0 or 10.0).
+        Missing markers:  lower --threshold (e.g. 2.0), or open the
+            recording in Audacity (spectrogram view, 15–21 kHz band)
+            to confirm the tone is visible. Check --base-freq matches
+            what cheepsync-mark used.
     """
     if not find_only:
         _require_ffmpeg()
@@ -534,8 +509,6 @@ def main(
                 base_freq=base_freq,
                 fsk_shift=fsk_shift,
                 threshold_factor=threshold,
-                rise_factor=rise,
-                max_gap_ratio=gap_ratio,
                 debug=debug,
             )
 

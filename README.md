@@ -121,11 +121,9 @@ cheepsync-sync cam_a.MOV cam_b.MOV --output-dir ./synced
 | `--session-log` | — | Optional `.json` from `cheepsync-mark` for wall-clock annotation. |
 | `--find` | — | Report only; no re-encoding. |
 | `--output-dir` | `.` | Where to write re-encoded files. |
-| `--lowpass-hz` | 16000 | Low-pass cutoff for output audio. |
-| `--threshold` | 3.0 | Noise-floor multiplier for onset detection. Raise if too many false positives. |
-| `--rise` | 2.0 | Rising-edge factor. Raise in very quiet rooms if camera electronics trigger false positives. |
-| `--gap-ratio` | 0.6 | Max gap/sync energy ratio. Raise for extremely loud environments. |
-| `--debug` | — | Print per-candidate validation reasons (very verbose). |
+| `--lowpass-hz` | 17500 | Low-pass cutoff for output audio. |
+| `--threshold` | 3.0 | Noise-floor multiplier for onset detection. Raise if too many false positives; lower if markers are missed. |
+| `--debug` | — | Print detection details for each candidate onset (verbose). |
 | `--verbose` | — | Print ffmpeg progress and metadata. |
 
 ---
@@ -138,12 +136,13 @@ Each marker burst is **200 ms** total:
 [30ms sync pulse @ base_freq] [10ms silence] [8 FSK bits × 20ms each]
 ```
 
-The 30ms sync pulse followed by 10ms of silence is the structural fingerprint used to reject false positives: camera electronics noise and environmental bursts at 18 kHz rarely have this exact pattern.
+The 30ms sync pulse followed by 10ms of silence acts as a structural header: the FSK decoder skips past it to find the 8 data bits that follow.
 
-Detection is three-stage:
-1. **Absolute threshold** — energy must exceed 3× the noise floor
-2. **Rising edge** — onset must be 2× louder than the preceding 20ms (rejects sustained tones)
-3. **Gap silence** — the 10ms gap after the sync pulse must be below 60% of sync pulse energy (rejects noise bursts without the expected gap)
+Detection pipeline:
+1. **Highpass filter** at base_freq to isolate the sync signal band
+2. **RMS envelope** — energy in 5ms windows
+3. **Threshold onset detection** — energy must exceed noise_floor × threshold_factor, with a 250ms refractory period between detections
+4. **FSK decode** — at each onset, skip the sync pulse + gap, then compare FFT magnitudes at the two FSK frequencies across 8 bit windows
 
 ---
 
