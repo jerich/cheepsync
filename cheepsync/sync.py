@@ -421,15 +421,27 @@ def _run_ffmpeg(cmd: list[str], verbose: bool) -> None:
     help="Low-pass filter cutoff for output audio (Hz).",
 )
 @click.option(
-    "--threshold", default=5.0, show_default=True,
-    help="Absolute detection threshold factor (noise_floor × factor).",
+    "--threshold", default=3.0, show_default=True,
+    help=(
+        "Absolute detection threshold factor (noise_floor × factor). "
+        "Lower values catch more markers in noisy environments; higher values "
+        "reduce false-positive candidates (gap check handles most FP anyway)."
+    ),
 )
 @click.option(
-    "--rise", default=3.0, show_default=True,
+    "--rise", default=2.0, show_default=True,
     help=(
-        "Rising-edge factor: candidate onset must be this many times louder than "
-        "the preceding 20ms average. Increase to reject more false positives from "
-        "camera electronics noise; decrease if real markers are being missed."
+        "Rising-edge factor: onset must be this many times louder than the "
+        "preceding 20ms. Lower for noisy environments (rink, outdoors). "
+        "Raise only if camera electronics noise causes false positives."
+    ),
+)
+@click.option(
+    "--gap-ratio", default=0.6, show_default=True,
+    help=(
+        "Max gap/sync RMS ratio for structural validation. After the 30ms sync "
+        "pulse there must be a silent 10ms gap; this sets how silent. "
+        "0.6 = gap energy < 60%% of sync pulse. Raise for very loud environments."
     ),
 )
 @click.option("--debug", is_flag=True,
@@ -447,6 +459,7 @@ def main(
     lowpass_hz: int,
     threshold: float,
     rise: float,
+    gap_ratio: float,
     debug: bool,
     verbose: bool,
 ) -> None:
@@ -522,6 +535,7 @@ def main(
                 fsk_shift=fsk_shift,
                 threshold_factor=threshold,
                 rise_factor=rise,
+                max_gap_ratio=gap_ratio,
                 debug=debug,
             )
 

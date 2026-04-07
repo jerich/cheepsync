@@ -169,9 +169,9 @@ def compute_envelope(
 def find_marker_onsets(
     envelope: npt.NDArray[np.float32],
     window_ms: float = 5.0,
-    threshold_factor: float = 5.0,
+    threshold_factor: float = 3.0,
     min_spacing_sec: float = MIN_MARKER_SPACING,
-    rise_factor: float = 3.0,
+    rise_factor: float = 2.0,
     lookback_windows: int = 4,
 ) -> list[int]:
     """Detect marker onset candidates in an RMS envelope array.
@@ -179,16 +179,16 @@ def find_marker_onsets(
     Two-condition detection (both must be satisfied):
 
     1. Absolute threshold: envelope[i] > median(quiet_half) × threshold_factor
-       — the classic noise-floor test.
+       — the classic noise-floor test.  Default 3× is intentionally lenient;
+       the gap-silence check in _validate_onset is the primary false-positive
+       gate, so we prefer not to miss real markers here.
 
     2. Rising edge: envelope[i] > mean(envelope[i-lookback_windows : i]) × rise_factor
        — the current window must be significantly louder than the preceding
-       `lookback_windows` windows (default 4 × 5ms = 20ms lookback).
-
-    The rising-edge condition is the key fix for camera electronics noise:
-    a sustained 18kHz tone from camera circuitry passes the absolute threshold
-    but has a rise ratio of ~1.0 and is rejected. A real marker sync pulse
-    has a sharp onset and shows a rise ratio of 10–50×.
+       20ms (4 × 5ms lookback).  Default 2× handles environments with
+       significant broadband ambient noise (roller rink, outdoors, etc.).
+       Camera electronics noise that isn't pulsed shows a rise ratio of ~1
+       and is still rejected; the gap check handles pulsed bursts.
 
     Returns onset indices in envelope-sample units.
     """
@@ -237,7 +237,7 @@ def _validate_onset(
     base_freq: float,
     fsk_shift: float,
     min_purity_ratio: float = 2.0,
-    max_gap_ratio: float = 0.5,
+    max_gap_ratio: float = 0.6,
 ) -> tuple[bool, str]:
     """Structural validation of a candidate marker onset.
 
@@ -352,9 +352,10 @@ def analyze_audio(
     sample_rate: int,
     base_freq: float = DEFAULT_BASE_FREQ,
     fsk_shift: float = DEFAULT_FSK_SHIFT,
-    threshold_factor: float = 5.0,
+    threshold_factor: float = 3.0,
     window_ms: float = 5.0,
-    rise_factor: float = 3.0,
+    rise_factor: float = 2.0,
+    max_gap_ratio: float = 0.6,
     debug: bool = False,
 ) -> list[tuple[float, int]]:
     """Detect and decode all FSK markers in an audio array.
@@ -390,7 +391,8 @@ def analyze_audio(
     raw: list[tuple[float, int]] = []
     for onset in onset_audio_samples:
         t = onset / sample_rate
-        passed, reason = _validate_onset(filtered, onset, sample_rate, base_freq, fsk_shift)
+        passed, reason = _validate_onset(filtered, onset, sample_rate, base_freq, fsk_shift,
+                                           max_gap_ratio=max_gap_ratio)
         if debug:
             print(f"    onset t={t:.3f}s → validation: {reason}")
         if not passed:
