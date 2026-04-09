@@ -107,9 +107,10 @@ cheepsync-sync cam_a.MOV cam_b.MOV --output-dir ./synced
 
 1. Detects markers in each file
 2. Picks the common markers and computes per-camera time offsets
-3. Prepends a black/silent clip to earlier-starting cameras
-4. Low-pass filters audio (≤16 kHz by default) to remove the sync tone
-5. Writes `*_synced` files — open them in any editor and align by start time
+3. Generates a `_START` offset clip for each non-reference camera
+4. Place each `_START` clip before its video on the NLE timeline to align
+
+Optionally pass `--lowpass-hz 17500` to also generate `_filtered` copies with the sync tones removed from audio.
 
 ### Options
 
@@ -119,9 +120,9 @@ cheepsync-sync cam_a.MOV cam_b.MOV --output-dir ./synced
 | `--fsk-shift` | 500 | Must match what `cheepsync-mark` used. |
 | `--sample-rate` | 48000 | Audio analysis sample rate. |
 | `--session-log` | — | Optional `.json` from `cheepsync-mark` for wall-clock annotation. |
-| `--find` | — | Report only; no re-encoding. |
-| `--output-dir` | `.` | Where to write re-encoded files. |
-| `--lowpass-hz` | 17500 | Low-pass cutoff for output audio. |
+| `--find` | — | Report only; no output files. |
+| `--output-dir` | `.` | Where to write offset clips and filtered files. |
+| `--lowpass-hz` | 0 | Low-pass cutoff for filtered copies (0 = disabled). Set to 17500 to remove sync tones. |
 | `--threshold` | 10.0 | Goertzel magnitude threshold factor (noise_floor × factor). Raise if too many false positives; lower if markers are missed. |
 | `--debug` | — | Print detection details for each candidate onset (verbose). |
 | `--verbose` | — | Print ffmpeg progress and metadata. |

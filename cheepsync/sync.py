@@ -32,7 +32,6 @@ import json
 import shutil
 import subprocess
 import sys
-import tempfile
 import warnings
 from pathlib import Path
 from statistics import median
@@ -296,79 +295,54 @@ def print_find_table(report: dict) -> None:
 
 
 # ---------------------------------------------------------------------------
-# Video re-encoding (unchanged from original)
+# Offset clip generation
 # ---------------------------------------------------------------------------
 
-def prepend_blank_and_filter(
-    video_path: Path,
-    prepend_seconds: float,
+def generate_offset_clip(
+    duration: float,
     output_path: Path,
     metadata: dict,
-    lowpass_hz: int = 17_500,
     verbose: bool = False,
 ) -> None:
+    """Generate a standalone black+silent video of the given duration.
+
+    The clip matches the source video's resolution, frame rate, and audio
+    sample rate so it can be placed on the NLE timeline before the original.
+    """
     fps = metadata["fps"] or 30.0
     width = metadata["width"] or 1920
     height = metadata["height"] or 1080
     arate = metadata["arate"] or 48_000
-    is_vfr = metadata["is_vfr"]
 
-    min_prepend = 1.0 / fps if fps > 0 else 1.0 / 30.0
-    if prepend_seconds < min_prepend:
-        if verbose:
-            click.echo(f"  Prepend {prepend_seconds:.3f}s < 1 frame — applying only lowpass filter")
-        _apply_lowpass_only(video_path, output_path, lowpass_hz, is_vfr, verbose)
-        return
+    if verbose:
+        click.echo(f"  Generating {duration:.3f}s offset clip → {output_path.name} …")
 
-    with tempfile.TemporaryDirectory() as tmpdir:
-        tmp = Path(tmpdir)
-        blank_path = tmp / "blank.mp4"
-        concat_list = tmp / "concat.txt"
-
-        if verbose:
-            click.echo(f"  Generating {prepend_seconds:.3f}s blank clip …")
-
-        _run_ffmpeg([
-            "ffmpeg", "-y",
-            "-f", "lavfi",
-            "-i", f"color=black:size={width}x{height}:rate={fps:.6f}:duration={prepend_seconds:.6f}",
-            "-f", "lavfi",
-            "-i", f"anullsrc=channel_layout=stereo:sample_rate={arate}:duration={prepend_seconds:.6f}",
-            "-c:v", "libx264", "-preset", "ultrafast", "-crf", "51",
-            "-c:a", "aac", "-b:a", "32k",
-            "-t", f"{prepend_seconds:.6f}",
-            str(blank_path),
-        ], verbose)
-
-        concat_list.write_text(
-            f"file '{blank_path}'\nfile '{video_path.resolve()}'\n"
-        )
-
-        if verbose:
-            click.echo(f"  Concatenating and filtering → {output_path.name} …")
-
-        v_codec = ["-c:v", "libx264", "-preset", "fast", "-vsync", "cfr"] if is_vfr else ["-c:v", "copy"]
-        _run_ffmpeg([
-            "ffmpeg", "-y",
-            "-f", "concat", "-safe", "0", "-i", str(concat_list),
-            *v_codec,
-            "-af", f"lowpass=f={lowpass_hz}",
-            "-c:a", "aac", "-b:a", "192k",
-            str(output_path),
-        ], verbose)
+    _run_ffmpeg([
+        "ffmpeg", "-y",
+        "-f", "lavfi",
+        "-i", f"color=black:size={width}x{height}:rate={fps:.6f}:duration={duration:.6f}",
+        "-f", "lavfi",
+        "-i", f"anullsrc=channel_layout=stereo:sample_rate={arate}:duration={duration:.6f}",
+        "-c:v", "libx264", "-preset", "ultrafast", "-crf", "23",
+        "-c:a", "aac", "-b:a", "32k",
+        "-t", f"{duration:.6f}",
+        str(output_path),
+    ], verbose)
 
 
-def _apply_lowpass_only(
+def apply_lowpass(
     video_path: Path,
     output_path: Path,
     lowpass_hz: int,
-    is_vfr: bool,
-    verbose: bool,
+    verbose: bool = False,
 ) -> None:
-    v_codec = ["-c:v", "libx264", "-preset", "fast", "-vsync", "cfr"] if is_vfr else ["-c:v", "copy"]
+    """Copy video stream and re-encode audio with a lowpass filter."""
+    if verbose:
+        click.echo(f"  Filtering audio → {output_path.name} …")
+
     _run_ffmpeg([
         "ffmpeg", "-y", "-i", str(video_path),
-        *v_codec,
+        "-c:v", "copy",
         "-af", f"lowpass=f={lowpass_hz}",
         "-c:a", "aac", "-b:a", "192k",
         str(output_path),
@@ -417,8 +391,9 @@ def _run_ffmpeg(cmd: list[str], verbose: bool) -> None:
     help="Filename for JSON report (written to --output-dir).",
 )
 @click.option(
-    "--lowpass-hz", default=17_500, show_default=True,
-    help="Low-pass filter cutoff for output audio (Hz).",
+    "--lowpass-hz", default=0, show_default=True,
+    help="Low-pass filter cutoff for output audio (Hz). 0 = disabled. "
+         "Set to e.g. 17500 to generate filtered copies of originals.",
 )
 @click.option(
     "--threshold", default=10.0, show_default=True,
@@ -449,8 +424,8 @@ def main(
 
     \b
     Modes:
-        --find          Show detected markers per file; no re-encoding.
-        (default)       Compute offsets and prepend blank video to align.
+        --find          Show detected markers per file; no output.
+        (default)       Compute offsets and generate offset clips.
 
     \b
     Example:
@@ -577,25 +552,50 @@ def main(
     click.echo(f"\nOffset report written to {json_path}")
 
     # -----------------------------------------------------------------------
-    # Re-encode
+    # Generate offset clips
     # -----------------------------------------------------------------------
-    click.echo("\nRe-encoding …")
+    click.echo("\nGenerating offset clips …")
+    generated: list[str] = []
     for path_str, info in offset_report["offsets"].items():
         video_path = Path(path_str)
         prepend = info["prepend_seconds"]
-        out_path = output_dir / f"{video_path.stem}_synced{video_path.suffix or '.mp4'}"
-        click.echo(f"  {video_path.name} → {out_path.name}  (prepend {prepend:.3f}s)")
+
+        if prepend < 1e-3:
+            click.echo(f"  {video_path.name}:  reference — no offset clip needed")
+            continue
+
+        suffix = video_path.suffix or ".mp4"
+        out_path = output_dir / f"{video_path.stem}_START{suffix}"
+        click.echo(f"  {video_path.name} → {out_path.name}  ({prepend:.3f}s)")
         try:
-            prepend_blank_and_filter(
-                video_path=video_path,
-                prepend_seconds=prepend,
+            generate_offset_clip(
+                duration=prepend,
                 output_path=out_path,
                 metadata=metadatas[path_str],
-                lowpass_hz=lowpass_hz,
                 verbose=verbose,
             )
+            generated.append(out_path.name)
         except RuntimeError as e:
             click.echo(f"  Error: {e}", err=True)
             sys.exit(1)
 
-    click.echo("\nDone. Load the *_synced files into your editor and align by start time.")
+    # -----------------------------------------------------------------------
+    # Optional lowpass filter
+    # -----------------------------------------------------------------------
+    if lowpass_hz > 0:
+        click.echo(f"\nApplying {lowpass_hz} Hz lowpass to originals …")
+        for path_str in offset_report["offsets"]:
+            video_path = Path(path_str)
+            suffix = video_path.suffix or ".mp4"
+            out_path = output_dir / f"{video_path.stem}_filtered{suffix}"
+            click.echo(f"  {video_path.name} → {out_path.name}")
+            try:
+                apply_lowpass(video_path, out_path, lowpass_hz, verbose)
+            except RuntimeError as e:
+                click.echo(f"  Error: {e}", err=True)
+                sys.exit(1)
+
+    click.echo(
+        "\nDone. Place each _START clip before its corresponding video "
+        "on the timeline to align."
+    )
