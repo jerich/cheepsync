@@ -421,11 +421,11 @@ def _run_ffmpeg(cmd: list[str], verbose: bool) -> None:
     help="Low-pass filter cutoff for output audio (Hz).",
 )
 @click.option(
-    "--threshold", default=3.0, show_default=True,
+    "--threshold", default=10.0, show_default=True,
     help=(
-        "Detection threshold factor (noise_floor × factor). "
-        "Lower values catch more markers in noisy environments; higher values "
-        "reduce false positives."
+        "Detection threshold factor applied to Goertzel tone magnitude "
+        "(noise_floor × factor). Lower catches more markers; higher reduces "
+        "false positives."
     ),
 )
 @click.option("--debug", is_flag=True,
@@ -459,8 +459,8 @@ def main(
 
     \b
     Troubleshooting:
-        Too many markers: raise --threshold (e.g. 5.0 or 10.0).
-        Missing markers:  lower --threshold (e.g. 2.0), or open the
+        Too many markers: raise --threshold (e.g. 20 or 50).
+        Missing markers:  lower --threshold (e.g. 5), or open the
             recording in Audacity (spectrogram view, 15–21 kHz band)
             to confirm the tone is visible. Check --base-freq matches
             what cheepsync-mark used.

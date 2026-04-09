@@ -122,7 +122,7 @@ cheepsync-sync cam_a.MOV cam_b.MOV --output-dir ./synced
 | `--find` | — | Report only; no re-encoding. |
 | `--output-dir` | `.` | Where to write re-encoded files. |
 | `--lowpass-hz` | 17500 | Low-pass cutoff for output audio. |
-| `--threshold` | 3.0 | Noise-floor multiplier for onset detection. Raise if too many false positives; lower if markers are missed. |
+| `--threshold` | 10.0 | Goertzel magnitude threshold factor (noise_floor × factor). Raise if too many false positives; lower if markers are missed. |
 | `--debug` | — | Print detection details for each candidate onset (verbose). |
 | `--verbose` | — | Print ffmpeg progress and metadata. |
 
@@ -139,10 +139,9 @@ Each marker burst is **200 ms** total:
 The 30ms sync pulse followed by 10ms of silence acts as a structural header: the FSK decoder skips past it to find the 8 data bits that follow.
 
 Detection pipeline:
-1. **Highpass filter** at base_freq to isolate the sync signal band
-2. **RMS envelope** — energy in 5ms windows
-3. **Threshold onset detection** — energy must exceed noise_floor × threshold_factor, with a 250ms refractory period between detections
-4. **FSK decode** — at each onset, skip the sync pulse + gap, then compare FFT magnitudes at the two FSK frequencies across 8 bit windows
+1. **Goertzel filter** at base_freq in 5ms windows — computes magnitude at the exact sync tone frequency (single DFT bin, no broadband pre-filter needed)
+2. **Threshold onset detection** — Goertzel magnitude must exceed noise_floor × threshold_factor, with a 250ms refractory period between detections
+3. **FSK decode** — at each onset, skip the sync pulse + gap, then compare Goertzel magnitudes at the two FSK frequencies across 8 bit windows
 
 ---
 

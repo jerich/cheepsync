@@ -12,8 +12,8 @@ Marker signal structure (one shot per button press):
 
 The 8-bit marker ID allows 256 unique markers per session.
 
-Detection: highpass filter at base_freq, RMS envelope, threshold onset
-detection, FSK decode at each onset.
+Detection: Goertzel filter at base_freq for onset detection (single-bin DFT,
+no broadband pre-filter needed), Goertzel-based FSK decode at each onset.
 """
 
 from __future__ import annotations
@@ -23,7 +23,6 @@ from typing import Optional
 
 import numpy as np
 import numpy.typing as npt
-from scipy import signal as sp_signal
 
 # ---------------------------------------------------------------------------
 # Defaults
@@ -110,50 +109,80 @@ def encode_marker(
 # Analysis helpers
 # ---------------------------------------------------------------------------
 
-def highpass_filter(
+def goertzel_power(
     audio: npt.NDArray[np.float32],
     sample_rate: int,
-    cutoff_hz: float,
-    order: int = 4,
-) -> npt.NDArray[np.float32]:
-    """Butterworth highpass via second-order sections (stable near Nyquist)."""
-    nyq = sample_rate / 2.0
-    wn = min(cutoff_hz / nyq, 0.999)
-    sos = sp_signal.butter(order, wn, btype="high", output="sos")
-    return sp_signal.sosfilt(sos, audio.astype(np.float64)).astype(np.float32)
+    freq: float,
+    window_n: int,
+) -> npt.NDArray[np.float64]:
+    """Goertzel magnitude-squared at *freq* in non-overlapping windows.
 
+    Equivalent to computing a single DFT bin per window, but O(N) per
+    frequency instead of O(N log N) for a full FFT.  All windows are
+    evaluated in parallel via numpy broadcasting.
 
-def compute_envelope(
-    audio: npt.NDArray[np.float32],
-    sample_rate: int,
-    window_ms: float = 5.0,
-) -> npt.NDArray[np.float32]:
-    """RMS energy envelope in non-overlapping windows."""
-    window_n = max(1, int(window_ms * 1e-3 * sample_rate))
+    Returns a 1-D float64 array with one power value per window.
+    """
     pad = (-len(audio)) % window_n
     padded = np.concatenate([audio, np.zeros(pad, dtype=np.float32)]) if pad else audio
-    frames = padded.reshape(-1, window_n)
-    return np.sqrt(np.mean(frames ** 2, axis=1)).astype(np.float32)
+    frames = padded.reshape(-1, window_n).astype(np.float64)
+
+    k = round(window_n * freq / sample_rate)
+    w = 2.0 * np.pi * k / window_n
+    coeff = 2.0 * np.cos(w)
+
+    s1 = np.zeros(frames.shape[0], dtype=np.float64)
+    s2 = np.zeros(frames.shape[0], dtype=np.float64)
+    for n in range(window_n):
+        s0 = frames[:, n] + coeff * s1 - s2
+        s2 = s1
+        s1 = s0
+
+    return s1 * s1 + s2 * s2 - coeff * s1 * s2
+
+
+def _goertzel_mag(
+    frame: npt.NDArray,
+    sample_rate: int,
+    freq: float,
+) -> float:
+    """Goertzel magnitude-squared at *freq* for a single frame."""
+    N = len(frame)
+    k = round(N * freq / sample_rate)
+    w = 2.0 * np.pi * k / N
+    coeff = 2.0 * np.cos(w)
+
+    s1 = 0.0
+    s2 = 0.0
+    for x in frame:
+        s0 = float(x) + coeff * s1 - s2
+        s2 = s1
+        s1 = s0
+
+    return s1 * s1 + s2 * s2 - coeff * s1 * s2
 
 
 def find_marker_onsets(
-    envelope: npt.NDArray[np.float32],
+    tone_mag: npt.NDArray[np.float64],
     window_ms: float = 5.0,
-    threshold_factor: float = 3.0,
+    threshold_factor: float = 10.0,
     min_spacing_sec: float = MIN_MARKER_SPACING,
 ) -> list[int]:
-    """Detect marker onsets in an RMS envelope.
+    """Detect marker onsets in a Goertzel magnitude timeseries.
 
-    Threshold = median(lower 50% of envelope) × threshold_factor.
+    Threshold = median(lower 50% of tone_mag) × threshold_factor.
+    Default factor is 10 — higher than for broadband RMS because a single
+    DFT bin's noise follows a Rayleigh distribution (wider tail than RMS).
+
     After each detection, skip min_spacing_sec (refractory period).
 
-    Returns onset indices in envelope-sample units.
+    Returns onset indices in window-sample units.
     """
-    if len(envelope) == 0:
+    if len(tone_mag) == 0:
         return []
 
-    sorted_env = np.sort(envelope)
-    noise_floor = float(np.median(sorted_env[: max(1, len(sorted_env) // 2)]))
+    sorted_mag = np.sort(tone_mag)
+    noise_floor = float(np.median(sorted_mag[: max(1, len(sorted_mag) // 2)]))
     threshold = noise_floor * threshold_factor
 
     window_sec = window_ms * 1e-3
@@ -161,8 +190,8 @@ def find_marker_onsets(
 
     onsets: list[int] = []
     i = 0
-    while i < len(envelope):
-        if envelope[i] > threshold:
+    while i < len(tone_mag):
+        if tone_mag[i] > threshold:
             onsets.append(i)
             i += refractory_samples
         else:
@@ -181,11 +210,14 @@ def decode_marker(
     """Decode the 8-bit FSK marker ID from an onset position.
 
     Skips the 30ms sync pulse + 10ms gap, then reads 8 FSK bits of 20ms each.
+    Each bit is decoded by comparing Goertzel magnitude at base_freq vs
+    base_freq + fsk_shift.
     Returns the decoded integer (0–255), or None if the recording is truncated.
     """
     skip_n = int((_SYNC_PULSE_DUR + _GAP_DUR) * sample_rate)
     bit_n = int(_BIT_DUR * sample_rate)
     data_start = onset_sample + skip_n
+    freq_1 = base_freq + fsk_shift
 
     bits: list[int] = []
     for i in range(_NUM_BITS):
@@ -195,18 +227,9 @@ def decode_marker(
             return None
 
         frame = audio[seg_start:seg_end].astype(np.float64)
-        frame *= np.hanning(len(frame))
-
-        fft_n = 1
-        while fft_n < len(frame):
-            fft_n <<= 1
-        spectrum = np.abs(np.fft.rfft(frame, n=fft_n))
-        freqs = np.fft.rfftfreq(fft_n, d=1.0 / sample_rate)
-
-        bin0 = int(np.argmin(np.abs(freqs - base_freq)))
-        bin1 = int(np.argmin(np.abs(freqs - (base_freq + fsk_shift))))
-
-        bits.append(1 if spectrum[bin1] > spectrum[bin0] else 0)
+        p0 = _goertzel_mag(frame, sample_rate, base_freq)
+        p1 = _goertzel_mag(frame, sample_rate, freq_1)
+        bits.append(1 if p1 > p0 else 0)
 
     result = 0
     for b in bits:
@@ -223,44 +246,49 @@ def analyze_audio(
     sample_rate: int,
     base_freq: float = DEFAULT_BASE_FREQ,
     fsk_shift: float = DEFAULT_FSK_SHIFT,
-    threshold_factor: float = 3.0,
+    threshold_factor: float = 10.0,
     window_ms: float = 5.0,
     debug: bool = False,
 ) -> list[tuple[float, int]]:
     """Detect and decode all FSK markers in an audio array.
 
     Pipeline:
-        1. Highpass filter at base_freq to isolate the sync signal band
-        2. Compute RMS envelope
-        3. Simple threshold onset detection
-        4. Decode 8-bit ID from each onset
-        5. Deduplicate: keep first occurrence of each marker_id
+        1. Goertzel filter at base_freq in non-overlapping windows (no
+           broadband pre-filter needed — Goertzel selects a single bin)
+        2. Threshold onset detection on Goertzel magnitude
+        3. Decode 8-bit ID from each onset via Goertzel at both FSK freqs
+        4. Deduplicate: keep first occurrence of each marker_id
 
     Returns list of (absolute_time_seconds, marker_id) sorted by time.
     """
-    filtered = highpass_filter(audio, sample_rate, base_freq)
-
-    envelope = compute_envelope(filtered, sample_rate, window_ms)
+    # Goertzel inherently selects a single frequency bin — no broadband
+    # pre-filtering needed.  Running on raw audio preserves the ambient noise
+    # floor at base_freq, giving the median-based threshold a meaningful
+    # baseline (a highpass would zero out most noise, collapsing the floor).
+    window_n = max(1, int(window_ms * 1e-3 * sample_rate))
+    tone_power = goertzel_power(audio, sample_rate, base_freq, window_n)
+    # Use magnitude (sqrt of power) — Rayleigh-distributed, tighter tails
+    # than chi-squared power, so threshold_factor works more predictably.
+    tone_mag = np.sqrt(tone_power)
 
     onset_env_indices = find_marker_onsets(
-        envelope,
+        tone_mag,
         window_ms=window_ms,
         threshold_factor=threshold_factor,
     )
 
     if debug:
-        sorted_env = np.sort(envelope)
-        nf = float(np.median(sorted_env[: max(1, len(sorted_env) // 2)]))
-        print(f"    noise_floor={nf:.6f}  threshold={nf * threshold_factor:.6f}  "
+        sorted_mag = np.sort(tone_mag)
+        nf = float(np.median(sorted_mag[: max(1, len(sorted_mag) // 2)]))
+        print(f"    noise_floor={nf:.4f}  threshold={nf * threshold_factor:.4f}  "
               f"candidates={len(onset_env_indices)}")
 
-    window_n = max(1, int(window_ms * 1e-3 * sample_rate))
     onset_audio_samples = [idx * window_n for idx in onset_env_indices]
 
     raw: list[tuple[float, int]] = []
     for onset in onset_audio_samples:
         t = onset / sample_rate
-        marker_id = decode_marker(filtered, onset, sample_rate, base_freq, fsk_shift)
+        marker_id = decode_marker(audio, onset, sample_rate, base_freq, fsk_shift)
         if marker_id is None:
             if debug:
                 print(f"    onset t={t:.3f}s → truncated")
